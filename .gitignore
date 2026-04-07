@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+converted/
+temp_seq/
+preview_temp/
+*.mp4
+*.log
+*.log.mbtree
+temp_seg*.txt
+bench_*.txt
