@@ -18,23 +18,45 @@ A Windows GUI for creating timelapses from Canon EOS R5 RAW (CR3) or JPEG image 
 - Dry run mode (30-frame preview)
 - Parallel segment encoding — ~5x faster than single-pass on multi-core CPUs
 
+## Platform Support
+
+The app auto-detects the runtime environment at startup:
+
+| Platform | How it works |
+|----------|-------------|
+| **Windows + WSL2** | Commands run via `wsl bash -c ...` (recommended, best performance) |
+| **Windows native** | Uses Git Bash if available, otherwise falls back to cmd.exe |
+| **macOS** | Native `bash`, ffmpeg/exiftool via Homebrew |
+| **Linux** | Native `bash`, ffmpeg/exiftool via apt/dnf/pacman |
+
 ## Requirements
 
-**Windows:**
+**Python:**
 - Python 3.8+
 - `Pillow` (`pip install Pillow`)
 
-**WSL2:**
-- `ffmpeg`
-- `ffprobe`
-- `exiftool` (only needed for CR3 RAW files)
+**ffmpeg + exiftool:**
+
+| Platform | Install |
+|----------|---------|
+| Windows (WSL2) | `sudo apt install ffmpeg exiftool` |
+| Windows native | [ffmpeg.org](https://ffmpeg.org/download.html) + [exiftool.org](https://exiftool.org) — add both to PATH |
+| macOS | `brew install ffmpeg exiftool` |
+| Linux | `sudo apt install ffmpeg libimage-exiftool-perl` |
+
+`exiftool` is only needed for CR3 RAW files.
 
 ## Usage
 
-Double-click `Timelapse Creator.bat`, or:
+**Windows:** Double-click `Timelapse Creator.bat`, or:
 
 ```
 python timelapse_gui.py
+```
+
+**macOS / Linux:**
+```
+python3 timelapse_gui.py
 ```
 
 1. Point it at a folder of JPEGs or CR3 files
