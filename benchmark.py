@@ -9,7 +9,13 @@ import glob
 
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 CONVERTED = os.path.join(WORK_DIR, "converted")
-WSL_WORK = "/mnt/c/Users/jhol/Desktop/timelapse"
+# Convert Windows path to WSL mount path dynamically
+def _win_to_wsl(p):
+    p = p.replace("\\", "/")
+    if len(p) >= 2 and p[1] == ':':
+        p = f"/mnt/{p[0].lower()}{p[2:]}"
+    return p
+WSL_WORK = _win_to_wsl(WORK_DIR)
 FPS = 30.0
 
 
