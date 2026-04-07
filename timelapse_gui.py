@@ -3,10 +3,89 @@ from tkinter import ttk, filedialog, messagebox
 import subprocess
 import os
 import io
+import sys
+import shutil
+import tempfile
 import threading
 import glob
 from datetime import datetime
 from PIL import Image, ImageTk, ImageChops, ImageFilter
+
+
+class RuntimeEnv:
+    """
+    Platform abstraction for running ffmpeg/exiftool commands.
+    Supports Windows+WSL2, macOS, Linux, and Windows native (with Git Bash).
+    """
+
+    def __init__(self):
+        self.mode = self._detect_mode()
+        self.tmp = self._detect_tmp()
+
+    def _detect_mode(self):
+        if sys.platform == 'win32':
+            try:
+                r = subprocess.run(["wsl", "echo", "ok"],
+                                   capture_output=True, text=True, timeout=5)
+                if r.returncode == 0:
+                    return 'wsl'
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                pass
+            return 'win'
+        return 'unix'  # macOS and Linux
+
+    def _detect_tmp(self):
+        if self.mode == 'wsl':
+            return '/tmp'
+        return tempfile.gettempdir().replace('\\', '/')
+
+    def _shell_exe(self):
+        """Shell executable for non-WSL platforms."""
+        if self.mode == 'unix':
+            return '/bin/bash'
+        # Windows native: prefer Git Bash for Unix command compatibility
+        bash = shutil.which('bash')
+        return bash  # None falls back to cmd.exe via shell=True
+
+    def run(self, cmd, **kwargs):
+        if self.mode == 'wsl':
+            return subprocess.run(["wsl", "bash", "-c", cmd], **kwargs)
+        exe = self._shell_exe()
+        if exe:
+            return subprocess.run([exe, "-c", cmd], **kwargs)
+        return subprocess.run(cmd, shell=True, **kwargs)
+
+    def popen(self, cmd, **kwargs):
+        if self.mode == 'wsl':
+            return subprocess.Popen(["wsl", "bash", "-c", cmd], **kwargs)
+        exe = self._shell_exe()
+        if exe:
+            return subprocess.Popen([exe, "-c", cmd], **kwargs)
+        return subprocess.Popen(cmd, shell=True, **kwargs)
+
+    def to_path(self, path):
+        """Convert a local filesystem path for use in shell commands."""
+        if self.mode == 'wsl':
+            p = path.replace("\\", "/")
+            if len(p) >= 2 and p[1] == ':':
+                p = f"/mnt/{p[0].lower()}{p[2:]}"
+            return p
+        return path.replace("\\", "/")
+
+    def open_folder(self, path):
+        if sys.platform == 'win32':
+            os.startfile(path)
+        elif sys.platform == 'darwin':
+            subprocess.run(["open", path])
+        else:
+            subprocess.run(["xdg-open", path])
+
+    def default_camera_path(self):
+        if sys.platform == 'win32':
+            return r"D:\DCIM\100EOSR5"
+        elif sys.platform == 'darwin':
+            return "/Volumes/CANONEOSR5/DCIM/100EOSR5"
+        return "/media/CANONEOSR5/DCIM/100EOSR5"
 
 
 class RangeSlider(tk.Canvas):
@@ -633,6 +712,9 @@ class TimelapseGUI:
         self.root.resizable(True, True)
         self.root.minsize(450, 670)
 
+        # Platform runtime
+        self.rt = RuntimeEnv()
+
         # Working directory
         self.work_dir = os.path.dirname(os.path.abspath(__file__))
         self.file_count = 0
@@ -677,7 +759,7 @@ class TimelapseGUI:
         ttk.Checkbutton(ext_frame, text="Use external source:",
                         variable=self.external_var,
                         command=self._toggle_external_source).pack(side="left")
-        self.external_path_var = tk.StringVar(value=r"D:\DCIM\100EOSR5")
+        self.external_path_var = tk.StringVar(value=self.rt.default_camera_path())
         self.external_path_entry = ttk.Entry(ext_frame, textvariable=self.external_path_var, width=25)
         self.external_path_entry.pack(side="left", padx=5)
         self.external_path_entry.configure(state="disabled")
@@ -836,10 +918,10 @@ class TimelapseGUI:
         threading.Thread(target=self._detect_hw_encoder, daemon=True).start()
 
     def _detect_hw_encoder(self):
-        """Probe ffmpeg in WSL for available hardware encoders. Updates UI label when done."""
+        """Probe ffmpeg for available hardware encoders. Updates UI label when done."""
         try:
-            result = subprocess.run(
-                ["wsl", "bash", "-c", "ffmpeg -hide_banner -encoders 2>/dev/null"],
+            result = self.rt.run(
+                "ffmpeg -hide_banner -encoders 2>/dev/null",
                 capture_output=True, text=True, timeout=15
             )
             output = result.stdout + result.stderr
@@ -897,8 +979,9 @@ class TimelapseGUI:
         chunk = len(selected_files) // n_segs
         frame_dur = 1.0 / fps
 
+        tmp = self.rt.tmp
         seg_concat_wins = []
-        seg_out_wsls = []
+        seg_out_paths = []
 
         for i in range(n_segs):
             s = i * chunk
@@ -906,27 +989,25 @@ class TimelapseGUI:
             concat_win = os.path.join(self.work_dir, f"temp_seg{i}.txt")
             with open(concat_win, 'w', newline='\n') as f:
                 for p in selected_files[s:e]:
-                    wp = p if wsl_paths else self._to_wsl_path(p)
+                    wp = p if wsl_paths else self.rt.to_path(p)
                     wp = wp.replace("'", "'\\''")
                     f.write(f"file '{wp}'\n")
                     f.write(f"duration {frame_dur:.6f}\n")
             seg_concat_wins.append(concat_win)
-            seg_out_wsls.append(f"/tmp/tl_seg{i}.mp4")
+            seg_out_paths.append(f"{tmp}/tl_seg{i}.mp4")
 
         # Clear any stale segment files
-        subprocess.run(["wsl", "bash", "-c", "rm -f /tmp/tl_seg*.mp4"], capture_output=True)
+        self.rt.run(f"rm -f {tmp}/tl_seg*.mp4", capture_output=True)
 
         vf_arg = f'-vf "{vf}"' if vf else ""
         procs = []
         for i in range(n_segs):
-            wsl_concat = self._to_wsl_path(seg_concat_wins[i])
             cmd = (
-                f'ffmpeg -threads 2 -f concat -safe 0 -i "{wsl_concat}" '
+                f'ffmpeg -threads 2 -f concat -safe 0 -i "{self.rt.to_path(seg_concat_wins[i])}" '
                 f'-r {fps:.4f} -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p '
-                f'-force_key_frames 00:00:00 {vf_arg} -y "{seg_out_wsls[i]}" 2>/dev/null'
+                f'-force_key_frames 00:00:00 {vf_arg} -y "{seg_out_paths[i]}" 2>/dev/null'
             )
-            proc = subprocess.Popen(["wsl", "bash", "-c", cmd],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = self.rt.popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             procs.append(proc)
             log_lines.append(f"[SEG {i}] {cmd}")
 
@@ -939,26 +1020,22 @@ class TimelapseGUI:
             _time.sleep(0.5)
 
         # Verify all segments produced output
-        check = subprocess.run(
-            ["wsl", "bash", "-c", f'ls {" ".join(seg_out_wsls)} 2>/dev/null | wc -l'],
-            capture_output=True, text=True
-        )
-        if int(check.stdout.strip() or 0) < n_segs:
-            log_lines.append(f"[SEG ERROR] Only {check.stdout.strip()} of {n_segs} segments produced")
+        produced = sum(1 for p in seg_out_paths if self._shell_file_exists(p))
+        if produced < n_segs:
+            log_lines.append(f"[SEG ERROR] Only {produced} of {n_segs} segments produced")
             return False
 
         # Copy-join all segments
         join_list_win = os.path.join(self.work_dir, "temp_join_list.txt")
         with open(join_list_win, 'w', newline='\n') as f:
-            for p in seg_out_wsls:
+            for p in seg_out_paths:
                 f.write(f"file '{p}'\n")
-        wsl_join = self._to_wsl_path(join_list_win)
 
         self.root.after(0, lambda mt=mode_text, pe=p_end-4:
                         self.set_progress(pe, f"{mt}Joining segments..."))
 
-        join_cmd = f'ffmpeg -f concat -safe 0 -i "{wsl_join}" -c:v copy -y "{output_wsl}" 2>/dev/null'
-        result = subprocess.run(["wsl", "bash", "-c", join_cmd], capture_output=True, text=True)
+        join_cmd = f'ffmpeg -f concat -safe 0 -i "{self.rt.to_path(join_list_win)}" -c:v copy -y "{output_wsl}" 2>/dev/null'
+        result = self.rt.run(join_cmd, capture_output=True, text=True)
         log_lines.append(f"[JOIN] {join_cmd}")
         log_lines.append(f"[JOIN STDERR] {result.stderr}")
 
@@ -968,9 +1045,16 @@ class TimelapseGUI:
             except: pass
         try: os.remove(join_list_win)
         except: pass
-        subprocess.run(["wsl", "bash", "-c", "rm -f /tmp/tl_seg*.mp4"], capture_output=True)
+        self.rt.run(f"rm -f {tmp}/tl_seg*.mp4", capture_output=True)
 
         return result.returncode == 0
+
+    def _shell_file_exists(self, shell_path):
+        """Check whether a file at a shell path exists (handles WSL /tmp paths)."""
+        if self.rt.mode == 'wsl' and shell_path.startswith('/'):
+            r = self.rt.run(f'[ -f "{shell_path}" ]', capture_output=True)
+            return r.returncode == 0
+        return os.path.isfile(shell_path)
 
     def _find_best_input_folder(self):
         """Auto-detect the best input folder based on available files"""
@@ -990,34 +1074,29 @@ class TimelapseGUI:
 
         return os.path.join(self.work_dir, "raw")
 
-    def _to_wsl_path(self, win_path):
-        """Convert a Windows path to WSL path, handling any drive letter"""
-        path = win_path.replace("\\", "/")
-        if len(path) >= 2 and path[1] == ':':
-            drive = path[0].lower()
-            path = f"/mnt/{drive}{path[2:]}"
-        return path
+    def _to_wsl_path(self, path):
+        """Convert a path for use in shell commands (delegates to RuntimeEnv)."""
+        return self.rt.to_path(path)
 
-    def _ensure_wsl_drive(self, wsl_path):
-        """Mount a Windows drive in WSL if not already accessible (e.g. D:, E:)"""
-        parts = wsl_path.split('/')
+    def _ensure_wsl_drive(self, shell_path):
+        """Mount a Windows drive in WSL if not already accessible. No-op on non-WSL."""
+        if self.rt.mode != 'wsl':
+            return True
+        parts = shell_path.split('/')
         if len(parts) >= 3 and parts[1] == 'mnt' and len(parts[2]) == 1:
             drive_letter = parts[2]
             if drive_letter == 'c':
                 return True
             mount_point = f"/mnt/{drive_letter}"
             drive = f"{drive_letter.upper()}:"
-            # Check if already accessible
-            check = subprocess.run(["wsl", "bash", "-c", f'[ -d "{wsl_path}" ]'],
+            check = subprocess.run(["wsl", "bash", "-c", f'[ -d "{shell_path}" ]'],
                                    capture_output=True, timeout=10)
             if check.returncode == 0:
                 return True
-            # Mount using wsl -u root (no sudo password needed)
             mount_cmd = f'mkdir -p "{mount_point}" && mount -t drvfs "{drive}" "{mount_point}"'
             subprocess.run(["wsl", "-u", "root", "bash", "-c", mount_cmd],
                            capture_output=True, timeout=15)
-            # Verify
-            verify = subprocess.run(["wsl", "bash", "-c", f'[ -d "{wsl_path}" ]'],
+            verify = subprocess.run(["wsl", "bash", "-c", f'[ -d "{shell_path}" ]'],
                                     capture_output=True, timeout=10)
             return verify.returncode == 0
         return True
@@ -1122,9 +1201,8 @@ class TimelapseGUI:
     def _detect_cr3_size(self, cr3_path):
         """Detect image dimensions from a CR3 file using exiftool"""
         try:
-            wsl_path = self._to_wsl_path(cr3_path)
-            cmd = f'exiftool -s -s -s -ImageWidth -ImageHeight "{wsl_path}"'
-            result = subprocess.run(["wsl", "bash", "-c", cmd], capture_output=True, text=True, timeout=10)
+            cmd = f'exiftool -s -s -s -ImageWidth -ImageHeight "{self.rt.to_path(cr3_path)}"'
+            result = self.rt.run(cmd, capture_output=True, text=True, timeout=10)
             if result.returncode == 0:
                 lines = result.stdout.strip().split('\n')
                 if len(lines) >= 2:
@@ -1178,14 +1256,9 @@ class TimelapseGUI:
 
         preview_jpg = os.path.join(preview_dir, "crop_preview.jpg")
 
-        # Convert paths for WSL
-        wsl_cr3 = self._to_wsl_path(cr3_path)
-        wsl_preview_dir = self._to_wsl_path(preview_dir)
-
-        wsl_out = f"{wsl_preview_dir}/crop_preview.jpg"
-        cmd = f'exiftool -b -JpgFromRaw "{wsl_cr3}" > "{wsl_out}"'
-        result = subprocess.run(["wsl", "bash", "-c", cmd],
-                     capture_output=True, text=True, timeout=30)
+        wsl_out = f"{self.rt.to_path(preview_dir)}/crop_preview.jpg"
+        cmd = f'exiftool -b -JpgFromRaw "{self.rt.to_path(cr3_path)}" > "{wsl_out}"'
+        result = self.rt.run(cmd, capture_output=True, text=True, timeout=30)
 
         if result.returncode == 0 and os.path.exists(preview_jpg) and os.path.getsize(preview_jpg) > 0:
             return preview_jpg
@@ -1202,7 +1275,7 @@ class TimelapseGUI:
             self.set_progress(10, "Extracting preview from RAW file...")
             preview_path = self._extract_cr3_preview()
             if not preview_path:
-                messagebox.showerror("Error", "Failed to extract preview from CR3 file.\nCheck that exiftool is installed in WSL.")
+                messagebox.showerror("Error", "Failed to extract preview from CR3 file.\nCheck that exiftool is installed.")
                 self.set_progress(0, "")
                 return
             # Temporarily swap preview path so CropWindow uses the extracted JPEG
@@ -1298,7 +1371,7 @@ class TimelapseGUI:
         self.update_calculations()
 
     def open_folder(self):
-        os.startfile(self.work_dir)
+        self.rt.open_folder(self.work_dir)
 
     def create_timelapse(self):
         if self.file_count == 0:
@@ -1324,9 +1397,8 @@ class TimelapseGUI:
         input_folder = self.folder_var.get()
         converted_folder = os.path.join(self.work_dir, "converted")
 
-        # Convert Windows path for WSL
-        wsl_input = self._to_wsl_path(input_folder)
-        wsl_work = self._to_wsl_path(self.work_dir)
+        wsl_input = self.rt.to_path(input_folder)
+        wsl_work = self.rt.to_path(self.work_dir)
         self._ensure_wsl_drive(wsl_input)
 
         try:
@@ -1334,14 +1406,13 @@ class TimelapseGUI:
 
             # Create/clear converted folder
             prep_cmd = f'cd "{wsl_work}" && rm -rf converted && mkdir -p converted'
-            subprocess.run(["wsl", "bash", "-c", prep_cmd], capture_output=True, text=True, cwd=self.work_dir)
+            self.rt.run(prep_cmd, capture_output=True, text=True)
 
             self.root.after(0, lambda: self.set_progress(20, f"Extracting JPEGs from {self.file_count} RAW files..."))
 
             # Extract JPEGs
             extract_cmd = f'exiftool -b -JpgFromRaw -w "{wsl_work}/converted/%f.jpg" -ext cr3 "{wsl_input}/"'
-            result = subprocess.run(["wsl", "bash", "-c", extract_cmd],
-                         capture_output=True, text=True, cwd=self.work_dir)
+            result = self.rt.run(extract_cmd, capture_output=True, text=True)
 
             self.root.after(0, lambda: self.set_progress(90, "Conversion complete"))
 
@@ -1359,7 +1430,7 @@ class TimelapseGUI:
             else:
                 self.root.after(0, lambda: self.set_progress(0, "Conversion failed"))
                 self.root.after(100, lambda: messagebox.showerror("Error",
-                    f"No JPEGs extracted. Check that exiftool is installed.\n\nStderr: {result.stderr[:500]}"))
+                    f"No JPEGs extracted. Check that exiftool is installed (brew/apt/choco).\n\nStderr: {result.stderr[:500]}"))
 
         except Exception as e:
             self.root.after(0, lambda: self.set_progress(0, f"Error: {str(e)}"))
@@ -1405,9 +1476,8 @@ class TimelapseGUI:
         log_lines.append(f"Max FPS: {self.max_fps_var.get() if self.mode_var.get() == 'duration' else 'N/A'}")
         log_lines.append("")
 
-        # Convert Windows path for WSL
-        wsl_input = self._to_wsl_path(input_folder)
-        wsl_work = self._to_wsl_path(self.work_dir)
+        wsl_input = self.rt.to_path(input_folder)
+        wsl_work = self.rt.to_path(self.work_dir)
         self._ensure_wsl_drive(wsl_input)
 
         # Build ffmpeg filter based on settings
@@ -1480,9 +1550,10 @@ class TimelapseGUI:
                 # Step 1: Prepare (10%)
                 self.root.after(0, lambda mt=mode_text: self.set_progress(10, f"{mt}Step 1/3: Preparing..."))
 
-                prep_cmd = 'rm -rf /tmp/tl_converted && mkdir -p /tmp/tl_converted'
+                tmp = self.rt.tmp
+                prep_cmd = f'rm -rf {tmp}/tl_converted && mkdir -p {tmp}/tl_converted'
                 log_lines.append(f"[PREP] {prep_cmd}")
-                result = subprocess.run(["wsl", "bash", "-c", prep_cmd], capture_output=True, text=True, cwd=self.work_dir)
+                result = self.rt.run(prep_cmd, capture_output=True, text=True)
                 log_lines.append(f"[PREP STDOUT] {result.stdout}")
                 log_lines.append(f"[PREP STDERR] {result.stderr}")
                 log_lines.append("")
@@ -1498,23 +1569,22 @@ class TimelapseGUI:
 
                 self.root.after(0, lambda ac=len(selected_files), mt=mode_text: self.set_progress(20, f"{mt}Step 2/3: Extracting {ac} JPEGs from RAW (batch)..."))
 
-                # Write file list for parallel extraction (one WSL path per line)
+                # Write file list for parallel extraction (one shell path per line)
                 filelist_path = os.path.join(self.work_dir, "temp_cr3_list.txt")
                 with open(filelist_path, 'w', newline='\n') as f:
                     for cr3_path in selected_files:
-                        f.write(self._to_wsl_path(cr3_path) + '\n')
+                        f.write(self.rt.to_path(cr3_path) + '\n')
 
-                wsl_filelist = self._to_wsl_path(filelist_path)
+                wsl_filelist = self.rt.to_path(filelist_path)
                 # Use xargs -P for parallel extraction (4 workers); fall back to serial if xargs unavailable
                 extract_cmd = (
                     f'cat "{wsl_filelist}" | xargs -P 4 -I{{}} '
-                    f'exiftool -b -JpgFromRaw -w "/tmp/tl_converted/%f.jpg" "{{}}" '
-                    f'|| exiftool -b -JpgFromRaw -w "/tmp/tl_converted/%f.jpg" -@ "{wsl_filelist}"'
+                    f'exiftool -b -JpgFromRaw -w "{tmp}/tl_converted/%f.jpg" "{{}}" '
+                    f'|| exiftool -b -JpgFromRaw -w "{tmp}/tl_converted/%f.jpg" -@ "{wsl_filelist}"'
                 )
                 log_lines.append(f"[EXTRACT] Parallel extracting {len(selected_files)} CR3 files")
                 log_lines.append(f"[EXTRACT CMD] {extract_cmd}")
-                result = subprocess.run(["wsl", "bash", "-c", extract_cmd],
-                             capture_output=True, text=True, cwd=self.work_dir)
+                result = self.rt.run(extract_cmd, capture_output=True, text=True)
                 log_lines.append(f"[EXTRACT STDOUT] {result.stdout}")
                 log_lines.append(f"[EXTRACT STDERR] {result.stderr}")
                 log_lines.append("")
@@ -1530,18 +1600,19 @@ class TimelapseGUI:
                 # Step 3: Encode video
                 self.root.after(0, lambda mt=mode_text: self.set_progress(70, f"{mt}Step 3/3: Encoding video (parallel)..."))
 
-                # Build list of extracted JPEG paths (WSL paths in /tmp/tl_converted)
-                extracted_wsl = []
-                for cr3_path in selected_files:
-                    base = os.path.splitext(os.path.basename(cr3_path))[0]
-                    extracted_wsl.append(f"/tmp/tl_converted/{base}.jpg")
+                tmp = self.rt.tmp
+                # Build list of extracted JPEG paths in tmp/tl_converted
+                extracted_wsl = [
+                    f"{tmp}/tl_converted/{os.path.splitext(os.path.basename(p))[0]}.jpg"
+                    for p in selected_files
+                ]
 
                 vf_no_dfl_parts = [p for p in vf_parts if 'deflicker' not in p]
                 vf_no_dfl = ",".join(vf_no_dfl_parts) if vf_no_dfl_parts else ""
                 wsl_output = f"{wsl_work}/{output_filename}"
 
                 if self.deflicker_var.get():
-                    wsl_temp = "/tmp/tl_joined_temp.mp4"
+                    wsl_temp = f"{tmp}/tl_joined_temp.mp4"
                     ok = self._parallel_encode(extracted_wsl, fps, vf_no_dfl,
                                                wsl_temp, log_lines, mode_text, 70, 85,
                                                wsl_paths=True)
@@ -1552,20 +1623,21 @@ class TimelapseGUI:
                             f'cd "{wsl_work}" && ffmpeg -threads 0 -i "{wsl_temp}" '
                             f'{enc_args} -vf "deflicker=mode=am:size=3" -y "{output_filename}" 2>/dev/null'
                         )
-                        subprocess.run(["wsl", "bash", "-c", dfl_cmd], capture_output=True)
-                        subprocess.run(["wsl", "bash", "-c", f"rm -f {wsl_temp}"], capture_output=True)
+                        self.rt.run(dfl_cmd, capture_output=True)
+                        self.rt.run(f"rm -f {wsl_temp}", capture_output=True)
                 else:
                     self._parallel_encode(extracted_wsl, fps, vf_no_dfl,
                                           wsl_output, log_lines, mode_text, 70, 90,
                                           wsl_paths=True)
 
-                # Cleanup WSL temp dir
-                subprocess.run(["wsl", "bash", "-c", "rm -rf /tmp/tl_converted"], capture_output=True)
+                # Cleanup temp dir
+                self.rt.run(f"rm -rf {tmp}/tl_converted", capture_output=True)
 
                 self.root.after(0, lambda mt=mode_text: self.set_progress(90, f"{mt}Encoding complete"))
 
             else:
                 # JPEG path: parallel segment encode for speed
+                tmp = self.rt.tmp
                 frame_start = range_start - 1
                 frame_end = range_end
                 selected_files = self.file_list[frame_start:frame_end]
@@ -1588,7 +1660,7 @@ class TimelapseGUI:
 
                 if self.deflicker_var.get():
                     # Encode to temp file, then deflicker pass
-                    wsl_temp = "/tmp/tl_joined_temp.mp4"
+                    wsl_temp = f"{tmp}/tl_joined_temp.mp4"
                     ok = self._parallel_encode(selected_files, fps, vf_no_dfl,
                                                wsl_temp, log_lines, mode_text, 10, 75)
                     if ok:
@@ -1598,11 +1670,10 @@ class TimelapseGUI:
                             f'cd "{wsl_work}" && ffmpeg -threads 0 -i "{wsl_temp}" '
                             f'{enc_args} -vf "deflicker=mode=am:size=3" -y "{output_filename}" 2>/dev/null'
                         )
-                        result = subprocess.run(["wsl", "bash", "-c", dfl_cmd],
-                                                capture_output=True, text=True)
+                        result = self.rt.run(dfl_cmd, capture_output=True, text=True)
                         log_lines.append(f"[DEFLICKER] {dfl_cmd}")
                         log_lines.append(f"[DEFLICKER STDERR] {result.stderr}")
-                        subprocess.run(["wsl", "bash", "-c", f"rm -f {wsl_temp}"], capture_output=True)
+                        self.rt.run(f"rm -f {wsl_temp}", capture_output=True)
                 else:
                     ok = self._parallel_encode(selected_files, fps, vf_no_dfl,
                                                wsl_output, log_lines, mode_text, 10, 90)
@@ -1872,10 +1943,8 @@ class TimelapseGUI:
         """Load a frame as grayscale, resized to max_size on longest side"""
         try:
             if path.lower().endswith(".cr3"):
-                wsl_path = self._to_wsl_path(path)
-                cmd = f'exiftool -b -JpgFromRaw "{wsl_path}"'
-                result = subprocess.run(["wsl", "bash", "-c", cmd],
-                                        capture_output=True, timeout=30)
+                cmd = f'exiftool -b -JpgFromRaw "{self.rt.to_path(path)}"'
+                result = self.rt.run(cmd, capture_output=True, timeout=30)
                 if result.returncode != 0 or not result.stdout:
                     return None
                 img = Image.open(io.BytesIO(result.stdout))
@@ -1891,10 +1960,8 @@ class TimelapseGUI:
         """Load a frame as RGBA at target_size"""
         try:
             if path.lower().endswith(".cr3"):
-                wsl_path = self._to_wsl_path(path)
-                cmd = f'exiftool -b -JpgFromRaw "{wsl_path}"'
-                result = subprocess.run(["wsl", "bash", "-c", cmd],
-                                        capture_output=True, timeout=30)
+                cmd = f'exiftool -b -JpgFromRaw "{self.rt.to_path(path)}"'
+                result = self.rt.run(cmd, capture_output=True, timeout=30)
                 if result.returncode != 0 or not result.stdout:
                     return None
                 img = Image.open(io.BytesIO(result.stdout))
@@ -1981,31 +2048,26 @@ class TimelapseGUI:
     def _run_analysis_video(self):
         """Analyze motion from video file (background thread)"""
         tmp_dir_win = os.path.join(self.work_dir, "_heatmap_temp")
-        wsl_tmp = self._to_wsl_path(tmp_dir_win)
+        shell_tmp = self.rt.to_path(tmp_dir_win)
 
         try:
             video_path = self._video_path_var.get()
-            wsl_video = self._to_wsl_path(video_path)
-            self._ensure_wsl_drive(wsl_video)
+            shell_video = self.rt.to_path(video_path)
+            self._ensure_wsl_drive(shell_video)
             sample_rate = self._sample_rate_var.get()
 
             self.root.after(0, lambda: self._analyzer_status.set(
                 "Extracting frames from video..."))
 
-            # Prepare temp directory (use WSL for both cleanup and create to avoid sync issues)
-            prep_cmd = f'rm -rf "{wsl_tmp}" && mkdir -p "{wsl_tmp}"'
-            subprocess.run(["wsl", "bash", "-c", prep_cmd],
-                           capture_output=True, timeout=10)
+            prep_cmd = f'rm -rf "{shell_tmp}" && mkdir -p "{shell_tmp}"'
+            self.rt.run(prep_cmd, capture_output=True, timeout=10)
 
-            # Extract ALL frames as JPEGs (simple, no filter escaping issues)
-            extract_cmd = (f'ffmpeg -i "{wsl_video}" '
-                           f'-q:v 2 "{wsl_tmp}/frame_%06d.jpg"')
-            result = subprocess.run(["wsl", "bash", "-c", extract_cmd],
-                                    capture_output=True, text=True, timeout=600)
+            extract_cmd = (f'ffmpeg -i "{shell_video}" '
+                           f'-q:v 2 "{shell_tmp}/frame_%06d.jpg"')
+            result = self.rt.run(extract_cmd, capture_output=True, text=True, timeout=600)
 
             if self._analysis_cancel:
-                subprocess.run(["wsl", "bash", "-c", f'rm -rf "{wsl_tmp}"'],
-                               capture_output=True)
+                self.rt.run(f'rm -rf "{shell_tmp}"', capture_output=True)
                 self.root.after(0, lambda: self._analyzer_status.set("Cancelled"))
                 self._analysis_running = False
                 return
@@ -2015,8 +2077,7 @@ class TimelapseGUI:
 
             if len(all_frames) == 0:
                 err = result.stderr[-500:] if result.stderr else "Unknown error"
-                subprocess.run(["wsl", "bash", "-c", f'rm -rf "{wsl_tmp}"'],
-                               capture_output=True)
+                self.rt.run(f'rm -rf "{shell_tmp}"', capture_output=True)
                 self.root.after(0, lambda e=err: messagebox.showerror("Extraction Failed",
                     f"ffmpeg could not extract frames from video.\n\n{e}"))
                 self._analysis_running = False
@@ -2029,8 +2090,7 @@ class TimelapseGUI:
             frames = all_frames[::sample_rate]
 
             if len(frames) < 2:
-                subprocess.run(["wsl", "bash", "-c", f'rm -rf "{wsl_tmp}"'],
-                               capture_output=True)
+                self.rt.run(f'rm -rf "{shell_tmp}"', capture_output=True)
                 self.root.after(0, lambda n=len(frames), sr=sample_rate: messagebox.showerror(
                     "Too Few Frames",
                     f"Only {n} frame(s) after sampling every {sr}. "
@@ -2080,8 +2140,7 @@ class TimelapseGUI:
                 prev_gray = gray
 
             # Cleanup temp dir
-            subprocess.run(["wsl", "bash", "-c", f'rm -rf "{wsl_tmp}"'],
-                           capture_output=True)
+            self.rt.run(f'rm -rf "{shell_tmp}"', capture_output=True)
 
             if self._analysis_cancel:
                 self.root.after(0, lambda: self._analyzer_status.set("Cancelled"))
@@ -2101,8 +2160,7 @@ class TimelapseGUI:
 
         except Exception as e:
             # Cleanup on error
-            subprocess.run(["wsl", "bash", "-c", f'rm -rf "{wsl_tmp}"'],
-                           capture_output=True)
+            self.rt.run(f'rm -rf "{shell_tmp}"', capture_output=True)
             self.root.after(0, lambda: self._analyzer_status.set(f"Error: {str(e)}"))
         finally:
             self._analysis_running = False
