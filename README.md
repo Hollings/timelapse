@@ -1,0 +1,65 @@
+# Timelapse Creator
+
+A Windows GUI for creating timelapses from Canon EOS R5 RAW (CR3) or JPEG image sequences. All heavy processing runs in WSL2.
+
+![Python](https://img.shields.io/badge/python-3.8+-blue) ![Platform](https://img.shields.io/badge/platform-Windows%20%2B%20WSL2-lightgrey)
+
+## Features
+
+- Supports CR3 RAW files (extracts embedded JPEGs via exiftool) and plain JPEGs
+- Visual crop tool with aspect ratio presets and resolution snapping
+- Frame range selection with a double-thumb slider
+- Rotation (90 CW/CCW, 180)
+- Deflicker filter (temporal averaging)
+- Hardware encoder detection: NVENC, AMF, QSV — falls back to libx264
+- Speed presets: fast / balanced / quality
+- Dry run mode (30-frame preview)
+- Parallel segment encoding — ~5x faster than single-pass on multi-core CPUs
+
+## Requirements
+
+**Windows:**
+- Python 3.8+
+- `Pillow` (`pip install Pillow`)
+
+**WSL2:**
+- `ffmpeg`
+- `ffprobe`
+- `exiftool` (only needed for CR3 RAW files)
+
+## Usage
+
+Double-click `Timelapse Creator.bat`, or:
+
+```
+python timelapse_gui.py
+```
+
+1. Point it at a folder of JPEGs or CR3 files
+2. Set FPS, resolution, and any crop/rotation
+3. Hit **Create Timelapse**
+
+Output is saved to the same folder as the source images, named `timelapse_YYYY-MM-DD_HH-MM-SS.mp4`.
+
+## How It Works
+
+The GUI runs on Windows but shells out to WSL for all processing:
+
+1. **CR3 flow**: `exiftool` extracts embedded JPEGs into `converted/`, then encodes
+2. **JPEG flow**: selected frames are encoded directly from their Windows paths via `/mnt/` mount
+
+### Parallel encoding
+
+For large sequences (1000+ frames), the frame list is split into N segments (up to 12), each encoded simultaneously with `libx264 ultrafast` using 2 threads. The segments are then joined with `-c:v copy` (no re-encode). An optional deflicker pass runs on the final joined video.
+
+On a Ryzen 9 5900X with 5284 × 45MP JPEGs, this cuts encode time from ~10 minutes to ~2 minutes.
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `timelapse_gui.py` | Main GUI application (~1600 lines) |
+| `make_timelapse.sh` | CLI wrapper for headless use |
+| `benchmark.py` | Performance benchmark script |
+| `tl_prescale.py` | PIL draft-mode parallel prescaler (experimental) |
+| `tl_resize.sh` | ffmpeg resize helper used by benchmark |
