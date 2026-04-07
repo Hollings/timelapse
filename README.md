@@ -2,6 +2,8 @@
 
 A Windows GUI for creating timelapses from Canon EOS R5 RAW (CR3) or JPEG image sequences. All heavy processing runs in WSL2.
 
+![Screenshot](screenshot.png)
+
 ![Python](https://img.shields.io/badge/python-3.8+-blue) ![Platform](https://img.shields.io/badge/platform-Windows%20%2B%20WSL2-lightgrey)
 
 ## Features
